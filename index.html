@@ -350,6 +350,19 @@
       /* ---------- escala carregada aberta ---------- */
       .scale-view-head { padding-top: 1.1rem; }
       .scale-file { margin: 0.35rem 0 0; color: var(--dim); font-size: 0.9rem; overflow-wrap: anywhere; }
+      .scale-month-nav { display: flex; align-items: center; gap: 0.6rem; margin-top: 1rem; }
+      .scale-month-arrow {
+        flex: 0 0 auto; width: 3rem; height: 3rem; border-radius: 50%;
+        border: 1px solid var(--border); background: var(--surface);
+        color: var(--accent); font-size: 1.7rem; line-height: 1; font-weight: 700; cursor: pointer;
+      }
+      .scale-month-arrow:disabled { opacity: 0.35; cursor: default; }
+      .scale-month-current { flex: 1; text-align: center; min-width: 0; }
+      .scale-month-current strong {
+        display: block; font-family: "Barlow Condensed", sans-serif; font-size: 1.7rem;
+        font-weight: 700; text-transform: uppercase; color: var(--accent); line-height: 1.1;
+      }
+      .scale-month-current span { display: block; color: var(--dim); font-size: 0.85rem; margin-top: 0.1rem; }
       .day-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 1rem; }
       .day-chips button {
         border: 1px solid var(--border); background: var(--surface); color: var(--text);
@@ -2821,6 +2834,11 @@ window.parsePerguntaEscala = parsePerguntaEscala;
            índice em user.uploads e dia escolhido ("all" = mês inteiro). */
         var viewingUploadIdx = null;
         var viewingDay = null;
+        /* Mês ("AAAA-MM") exibido na escala aberta e datas dela: escala
+           longa (ex.: São Francisco do Sul, meses seguidos) mostra só os
+           dias do mês escolhido nas setinhas, sem rolar o ano inteiro. */
+        var viewingMonthKey = null;
+        var viewingDates = [];
         var TRASH_SVG = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M9 7V5h6v2M6.5 7l1 13h9l1-13M10 11v6M14 11v6"/></svg>';
 
         function monthShifts(user, year, month) {
@@ -3309,6 +3327,35 @@ window.parsePerguntaEscala = parsePerguntaEscala;
             : '<p class="empty-box">Ninguém escalado nesse dia, nessa escala.</p>';
           return html;
         }
+        /* Meses ("AAAA-MM") cobertos pelas datas da escala, em ordem. */
+        function scaleMonths(dates) {
+          var seen = {};
+          (dates || []).forEach(function (iso) { seen[iso.slice(0, 7)] = true; });
+          return Object.keys(seen).sort();
+        }
+        function scaleMonthDates(dates, monthKey) {
+          return (dates || []).filter(function (iso) { return iso.slice(0, 7) === monthKey; });
+        }
+        /* Mês em que a escala abre: o mês atual, se ela cobrir; senão o
+           primeiro mês futuro dela; senão o primeiro mês da escala. */
+        function pickScaleMonth(months, today) {
+          if (!months || months.length === 0) return null;
+          var cur = String(today || "").slice(0, 7);
+          if (months.indexOf(cur) >= 0) return cur;
+          for (var i = 0; i < months.length; i++) { if (months[i] > cur) return months[i]; }
+          return months[0];
+        }
+        /* Ao trocar de mês: "Mês inteiro" continua mês inteiro (do novo
+           mês); dia escolhido vai para o mesmo número de dia no novo mês,
+           se a escala tiver esse dia; senão volta para "Mês inteiro". */
+        function shiftViewingDay(day, monthDates) {
+          if (!day || day === "all") return "all";
+          var num = day.slice(8, 10);
+          for (var i = 0; i < monthDates.length; i++) {
+            if (monthDates[i].slice(8, 10) === num) return monthDates[i];
+          }
+          return "all";
+        }
         function renderScaleViewer() {
           var user = loadData();
           var uploads = user.uploads || [];
@@ -3317,14 +3364,16 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           if (!u || !box) return;
           var isBc = u.tipo === "bc";
           var title = isBc ? "Escala de Bombeiro" : "Escala de Guarda-Vidas";
-          if (u.mesReferencia) {
+          var entries0 = uploadEntries(user, u);
+          var multiMonth = scaleMonths(entries0.map(function (r) { return r.date; })).length > 1;
+          if (u.mesReferencia && !multiMonth) {
             var p = u.mesReferencia.split("-");
             var mes = MONTHS[Number(p[1]) - 1];
             title += " · " + mes.charAt(0).toUpperCase() + mes.slice(1) + " " + p[0];
           }
           $("scaleViewTitle").textContent = title;
           $("scaleViewFile").textContent = u.fileName || "";
-          var entries = uploadEntries(user, u);
+          var entries = entries0;
           if (entries.length === 0) {
             var own = allShifts(user).filter(function (s) {
               return shiftTipo(s) === (isBc ? "bc" : "gv") &&
@@ -3343,26 +3392,53 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           var dates = [];
           entries.forEach(function (r) { if (dates.indexOf(r.date) < 0) dates.push(r.date); });
           dates.sort();
+          viewingDates = dates;
+          var months = scaleMonths(dates);
           if (!viewingDay || (viewingDay !== "all" && dates.indexOf(viewingDay) < 0)) {
             var today = todayISO();
             viewingDay = dates.indexOf(today) >= 0 ? today : dates[0];
           }
+          if (!viewingMonthKey || months.indexOf(viewingMonthKey) < 0) {
+            viewingMonthKey = viewingDay !== "all"
+              ? viewingDay.slice(0, 7)
+              : pickScaleMonth(months, todayISO());
+          }
+          var monthDates = scaleMonthDates(dates, viewingMonthKey);
+          if (viewingDay !== "all" && monthDates.indexOf(viewingDay) < 0) viewingDay = "all";
+          var monthIdx = months.indexOf(viewingMonthKey);
+          var mp = viewingMonthKey.split("-");
+          var monthName = MONTHS[Number(mp[1]) - 1];
+          /* Seletor de mês só quando a escala cobre mais de um mês; escala
+             curta (ex.: quinzenal de Itapoá) continua como antes. */
+          var monthNav = months.length > 1
+            ? '<div class="scale-month-nav" aria-label="Mês da escala">' +
+              '<button type="button" class="scale-month-arrow" data-scale-month="-1" aria-label="Mês anterior"' +
+              (monthIdx <= 0 ? " disabled" : "") + ">‹</button>" +
+              '<div class="scale-month-current"><strong>' +
+              esc(monthName.charAt(0).toUpperCase() + monthName.slice(1)) + " " + esc(mp[0]) +
+              "</strong><span>mês " + (monthIdx + 1) + " de " + months.length +
+              " · toque nas setas para trocar</span></div>" +
+              '<button type="button" class="scale-month-arrow" data-scale-month="1" aria-label="Próximo mês"' +
+              (monthIdx >= months.length - 1 ? " disabled" : "") + ">›</button></div>"
+            : "";
           var chips = '<div class="day-chips" role="group" aria-label="Dia da escala">' +
             '<button type="button" data-scale-day="all" aria-pressed="' + (viewingDay === "all") + '">Mês inteiro</button>' +
-            dates.map(function (iso) {
+            monthDates.map(function (iso) {
               var dt = parseLocalDate(iso);
               return '<button type="button" data-scale-day="' + iso + '" aria-pressed="' +
                 (viewingDay === iso) + '">' + dt.getDate() + " " +
                 esc(weekdayOf(iso).slice(0, 3)) + "</button>";
             }).join("") + "</div>";
           var detail = viewingDay === "all"
-            ? dates.map(function (iso) { return scaleDayHtml(user, u, iso, entries); }).join("")
+            ? monthDates.map(function (iso) { return scaleDayHtml(user, u, iso, entries); }).join("")
             : scaleDayHtml(user, u, viewingDay, entries);
-          box.innerHTML = chips + detail;
+          box.innerHTML = monthNav + chips + detail;
         }
         function openScaleViewer(idx) {
           viewingUploadIdx = idx;
           viewingDay = null;
+          viewingMonthKey = null;
+          viewingDates = [];
           renderScaleViewer();
           showPage("escala");
         }
@@ -3960,6 +4036,17 @@ window.parsePerguntaEscala = parsePerguntaEscala;
         });
         $("scaleBackBtn").addEventListener("click", function () { showPage("perfil"); });
         $("scaleViewContent").addEventListener("click", function (e) {
+          var monthBtn = e.target.closest("[data-scale-month]");
+          if (monthBtn && !monthBtn.disabled) {
+            var months = scaleMonths(viewingDates);
+            var next = months.indexOf(viewingMonthKey) + Number(monthBtn.getAttribute("data-scale-month"));
+            if (next >= 0 && next < months.length) {
+              viewingMonthKey = months[next];
+              viewingDay = shiftViewingDay(viewingDay, scaleMonthDates(viewingDates, viewingMonthKey));
+              renderScaleViewer();
+            }
+            return;
+          }
           var dayBtn = e.target.closest("[data-scale-day]");
           if (dayBtn) {
             viewingDay = dayBtn.getAttribute("data-scale-day");
