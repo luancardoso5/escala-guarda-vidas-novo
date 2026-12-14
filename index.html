@@ -497,6 +497,12 @@
       .auth-counter strong { font-family:"Barlow Condensed",sans-serif; font-size:1.6rem; font-weight:700; color:var(--accent); vertical-align:-.12em; }
       .counter-big { font-family:"Barlow Condensed",sans-serif; font-size:3.4rem; font-weight:700; line-height:1; margin:.35rem 0 0; color:var(--accent); }
       .counter-label { margin:.2rem 0 0; font-weight:600; }
+      .counter-city-nav { display:flex; align-items:center; gap:.6rem; margin:.9rem 0 .2rem; }
+      .counter-city-arrow { flex:0 0 auto; width:3rem; height:3rem; border-radius:50%; border:1px solid var(--border); background:var(--bg); color:var(--accent); font-size:1.7rem; line-height:1; font-weight:700; cursor:pointer; }
+      .counter-city-arrow:disabled { opacity:.35; cursor:default; }
+      .counter-city-current { flex:1; text-align:center; min-width:0; }
+      .counter-city-current strong { display:block; font-family:"Barlow Condensed",sans-serif; font-size:1.7rem; font-weight:700; color:var(--accent); overflow-wrap:anywhere; }
+      .counter-city-current span { display:block; color:var(--dim); font-size:.85rem; margin-top:.1rem; }
     </style>
   </head>
   <body>
@@ -768,7 +774,14 @@
             <h2>Pessoas no aplicativo</h2>
             <p class="counter-big" data-counter-value>…</p>
             <p class="counter-label" data-counter-label>pessoas já contadas no aplicativo</p>
-            <p class="desc" data-counter-cities></p>
+            <div class="counter-city-nav" aria-label="Pessoas por cidade">
+              <button type="button" class="counter-city-arrow" id="counterCityPrevBtn" aria-label="Cidade anterior">‹</button>
+              <div class="counter-city-current">
+                <strong id="counterCityText">…</strong>
+                <span id="counterCityPos"></span>
+              </div>
+              <button type="button" class="counter-city-arrow" id="counterCityNextBtn" aria-label="Próxima cidade">›</button>
+            </div>
             <p class="desc">Cada pessoa é contada uma única vez: quem já tinha conta, quando entra de novo depois que todo mundo foi desligado; quem é novo, quando cria a conta. Quem ainda não abriu o aplicativo depois disso ainda não entrou nessa conta, então o número sobe conforme o pessoal vai entrando. Nenhum nome, e-mail ou plantão sai do aparelho — só o número sobe.</p>
             <p class="form-note hidden" id="counterNote"></p>
             <div class="row-btns">
@@ -2590,10 +2603,40 @@ window.parsePerguntaEscala = parsePerguntaEscala;
         var KNOWN_CITIES = ["Itapoá","São Francisco do Sul","Barra Velha","Araquari","Joinville","Garuva","Itajaí","Balneário Camboriú","Piçarras","Penha"];
         var counterBusy = false;
         var counterShown = null;
+        var counterCityRows = [];
+        var counterCityIndex = 0;
+        var counterCitySelected = "";
         function citySlug(city){
           return String(city||"Itapoá").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"") || "itapoa";
         }
-        function renderCounterCities(rows,total){
+        function renderCounterCityNav(){
+          var textEl=$("counterCityText"), posEl=$("counterCityPos");
+          var prev=$("counterCityPrevBtn"), next=$("counterCityNextBtn");
+          if(!textEl) return;
+          if(!counterCityRows.length){
+            textEl.textContent="—";
+            if(posEl) posEl.textContent="";
+            if(prev) prev.disabled=true;
+            if(next) next.disabled=true;
+            return;
+          }
+          if(counterCityIndex<0) counterCityIndex=counterCityRows.length-1;
+          if(counterCityIndex>=counterCityRows.length) counterCityIndex=0;
+          var r=counterCityRows[counterCityIndex];
+          counterCitySelected=citySlug(r.city);
+          textEl.textContent=r.city+": "+(r.value==null?"—":r.value.toLocaleString("pt-BR"));
+          if(posEl) posEl.textContent=counterCityRows.length>1
+            ? "cidade "+(counterCityIndex+1)+" de "+counterCityRows.length+" · toque nas setas para trocar"
+            : "";
+          if(prev) prev.disabled=counterCityRows.length<2;
+          if(next) next.disabled=counterCityRows.length<2;
+        }
+        function moveCounterCity(step){
+          if(counterCityRows.length<2) return;
+          counterCityIndex=(counterCityIndex+step+counterCityRows.length)%counterCityRows.length;
+          renderCounterCityNav();
+        }
+        function renderCounterCities(rows,total,allRows){
           if (typeof total==="number" && isFinite(total)) counterShown=total;
           var text = counterShown==null ? "—" : counterShown.toLocaleString("pt-BR");
           document.querySelectorAll("[data-counter-value]").forEach(function(el){el.textContent=text;});
@@ -2602,6 +2645,26 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           });
           var line = rows && rows.length ? rows.map(function(r){return r.city+": "+r.value.toLocaleString("pt-BR");}).join(" · ") : "";
           document.querySelectorAll("[data-counter-cities]").forEach(function(el){el.textContent=line;});
+          /* Navegador de cidades do Perfil: cidades com contagem + a
+             cidade da conta logada (mesmo com 0). Mantém a cidade
+             selecionada ao atualizar; na primeira vez começa na
+             cidade da pessoa. */
+          var nav=(rows||[]).slice();
+          var myCity="";
+          try{ var u=currentUser(); if(u&&u.city) myCity=u.city; }catch(e){}
+          if(myCity && !nav.some(function(r){return citySlug(r.city)===citySlug(myCity);})){
+            var mine=(allRows||[]).filter(function(r){return citySlug(r.city)===citySlug(myCity);})[0];
+            nav.push({city:myCity,value:mine?mine.value:0});
+          }
+          counterCityRows=nav;
+          var keep=counterCitySelected
+            ? nav.findIndex(function(r){return citySlug(r.city)===counterCitySelected;}) : -1;
+          if(keep>=0) counterCityIndex=keep;
+          else if(myCity){
+            var mineIdx=nav.findIndex(function(r){return citySlug(r.city)===citySlug(myCity);});
+            counterCityIndex=mineIdx>=0?mineIdx:0;
+          } else counterCityIndex=0;
+          renderCounterCityNav();
           var note=$("counterNote");
           if(note){
             if(counterShown==null){note.textContent="Não consegui consultar o contador agora (pode ser a internet). Toque em “Atualizar número” daqui a pouco.";note.classList.remove("hidden");}
@@ -2633,10 +2696,10 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           });
           return Promise.all(jobs).then(function(rows){
             var ok=rows.filter(function(r){return r.value!=null;});
-            if(!ok.length){renderCounterCities([],null);return null;}
+            if(!ok.length){renderCounterCities([],null,rows);return null;}
             var shown=ok.filter(function(r){return r.value>0;});
             var total=ok.reduce(function(a,r){return a+r.value;},0);
-            renderCounterCities(shown,total);
+            renderCounterCities(shown,total,ok);
             return total;
           });
         }
@@ -3776,6 +3839,8 @@ window.parsePerguntaEscala = parsePerguntaEscala;
             : "Conta criada! Agora confira seu nome e carregue o arquivo da sua escala.");
         });
         $("counterRefreshBtn").addEventListener("click", function () { ensureCounted(sessionEmail()); });
+        $("counterCityPrevBtn").addEventListener("click", function () { moveCounterCity(-1); });
+        $("counterCityNextBtn").addEventListener("click", function () { moveCounterCity(1); });
         $("logoutBtn").addEventListener("click", function () {
           setSession("");
           showAuth("login");
