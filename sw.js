@@ -11,7 +11,7 @@
       dos plantões mesmo com o app fechado. */
 "use strict";
 
-var CACHE = "egv-novo-cache-v4";
+var CACHE = "egv-novo-cache-v5";
 var APP_SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 
 function appUrl() {
@@ -141,6 +141,12 @@ self.addEventListener("periodicsync", function (event) {
 self.addEventListener("message", function (event) {
   if (event.data && event.data.type === "egv-check-alerts") {
     event.waitUntil(checkDueAlerts());
+  }
+  /* Versão nova do app assume na hora (auto-atualização ao abrir):
+     install já chama skipWaiting e activate já chama clients.claim;
+     esta mensagem é a reserva se alguma página pedir a troca. */
+  if (event.data && event.data.type === "egv-skip-waiting") {
+    self.skipWaiting();
   }
 });
 
