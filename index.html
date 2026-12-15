@@ -1186,7 +1186,10 @@ function geometricSegments(item, colFor) {
    célula com duas ou três pessoas vira uma lista de nomes, e não um nome
    gigante emendado. Sem dicionário para aquele nome, os pedaços seguidos
    ficam juntos como um nome só. */
-var CELL_STOPWORDS = { FOLGA: 1, OFF: 1, X: 1, POSTO: 1, ESCALA: 1, GUARDA: 1, VIDAS: 1 };
+/* ENQUETE entra aqui porque na escala de Itapoá a célula “⚠ ENQUETE ⚠”
+   marca vaga ainda sem nome — não é uma pessoa e não pode aparecer como
+   colega de posto. */
+var CELL_STOPWORDS = { FOLGA: 1, OFF: 1, X: 1, POSTO: 1, ESCALA: 1, GUARDA: 1, VIDAS: 1, ENQUETE: 1 };
 function cellNames(words, dictWords) {
   const names = [];
   let pending = [];
@@ -1222,8 +1225,24 @@ function cellNames(words, dictWords) {
   flush();
   return names;
 }
-function readPage(grid, dict, target) {
+function readPage(grid, dict, target, rotuloNoTopo) {
   const rowFor = (y) => {
+    if (rotuloNoTopo) {
+      /* Escala nova de Itapoá (dez/2026 em diante): o rótulo do posto fica
+         no topo do bloco e as linhas de nomes descem até o rótulo do posto
+         seguinte. A fronteira é o próprio rótulo (+3 de folga, porque a
+         primeira linha às vezes fica um pouco acima da base do rótulo).
+         Sem isso, as linhas de baixo de um posto caíam no posto seguinte
+         (ex.: Rafael, do P12, aparecia no P13). */
+      for (let i = 0;i < grid.labels.length; i++) {
+        const top = grid.labels[i].y + 3;
+        const next = grid.labels[i + 1];
+        const bottom = next ? next.y + 3 : -Infinity;
+        if (y <= top && y > bottom)
+          return i;
+      }
+      return -1;
+    }
     let bestIdx = -1;
     let bestDist = Infinity;
     for (let i = 0;i < grid.labels.length; i++) {
@@ -1340,6 +1359,32 @@ function parseEscala(pages, targetName, corpus, today) {
     }
   }
   const dict = [...dictSet].sort((a, b) => b.length - a.length);
+  /* Qual é o desenho da escala? Na antiga (05–15/12/2026) o rótulo do
+     posto fica no meio do bloco, com linha em branco separando os postos:
+     poucas linhas de nomes entre um rótulo e o seguinte (média 1,9) e a
+     primeira linha bem abaixo do rótulo. Na nova (16/12/2026 em diante) o
+     rótulo fica no topo do bloco e os nomes descem até o próximo rótulo:
+     mais linhas entre rótulos (média 2,6) e primeira linha colada no
+     rótulo. A conta é do documento inteiro, porque a 2ª página sozinha
+     tem blocos com linhas em branco e enganaria a detecção. */
+  let linhasEntreRotulos = 0;
+  let paresRotulos = 0;
+  let primeiraLinhaColada = 0;
+  for (const grid of grids) {
+    const rowYs = [...new Set(grid.dataItems.map((it) => Math.round(it.y * 2) / 2))].sort((a, b) => b - a);
+    for (let i = 0;i + 1 < grid.labels.length; i++) {
+      const label = grid.labels[i];
+      const next = grid.labels[i + 1];
+      linhasEntreRotulos += rowYs.filter((y) => y < label.y && y > next.y).length;
+      paresRotulos++;
+      const below = rowYs.find((y) => y < label.y);
+      if (below != null && label.y - below <= 6)
+        primeiraLinhaColada++;
+    }
+  }
+  const rotuloNoTopo = paresRotulos > 0 &&
+    linhasEntreRotulos / paresRotulos >= 2.3 &&
+    primeiraLinhaColada / paresRotulos >= 0.25;
   const monthCounts = new Map;
   const shifts = [];
   const seen = new Set;
@@ -1351,7 +1396,7 @@ function parseEscala(pages, targetName, corpus, today) {
       const key = col.iso.slice(0, 7);
       monthCounts.set(key, (monthCounts.get(key) ?? 0) + 1);
     }
-    const page = readPage(grid, dict, target);
+    const page = readPage(grid, dict, target, rotuloNoTopo);
     for (const s of page.shifts) {
       const key = `${s.date}|${s.posto}`;
       if (!seen.has(key)) {
