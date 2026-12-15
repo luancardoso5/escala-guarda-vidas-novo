@@ -217,6 +217,8 @@
       .upload-ok p { margin: 0; font-weight: 600; }
       .chips { list-style: none; display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.5rem 0 0; padding: 0; }
       .chips li { background: var(--surface); border-radius: 999px; padding: 0.2rem 0.6rem; font-size: 0.75rem; font-weight: 600; }
+      .file-notice { border: 1px solid var(--accent); background: var(--accent-soft, rgba(0,0,0,0.04)); border-radius: 1rem; padding: 1rem; margin-bottom: 1rem; }
+      .file-notice p { margin: 0 0 0.75rem; }
       .upload-warn {
         margin-top: 0.75rem; background: var(--flag-soft); border-radius: 8px;
         padding: 0.75rem; font-size: 0.9rem; font-weight: 600;
@@ -672,6 +674,13 @@
 
         <!-- ----- página: Início ----- -->
         <div class="page" id="pageInicio">
+          <section class="file-notice hidden" id="fileNotice" aria-label="Guardar o arquivo da escala">
+            <p id="fileNoticeText"></p>
+            <div class="row-btns">
+              <button type="button" class="btn-solid" id="fileNoticeLoadBtn">Carregar o arquivo da escala</button>
+              <button type="button" class="btn-outline" id="fileNoticeDismissBtn">Agora não</button>
+            </div>
+          </section>
           <section class="hero" id="nextShiftCard" aria-label="Próximo plantão">
             <div class="inner" id="heroContent"></div>
           </section>
@@ -2426,6 +2435,12 @@ window.parsePerguntaEscala = parsePerguntaEscala;
         var SESSION_KEY = "egvNovo.session.v2";
         var OLD_SESSION_KEY = "egvNovo.session.v1";
         var LEGACY_KEY = "egvNovo.local.v1";
+        /* Versão do leitor de escalas. Toda vez que a leitura melhorar,
+           subir este número: ao abrir, o app relê sozinho os arquivos de
+           escala guardados no aparelho (IndexedDB) que foram lidos com
+           versão antiga e atualiza plantões/colegas sem a pessoa precisar
+           carregar nada de novo. */
+        var PARSER_VERSION = 2;
 
         /* ---------- helpers básicos ---------- */
         function $(id) { return document.getElementById(id); }
@@ -2447,7 +2462,7 @@ window.parsePerguntaEscala = parsePerguntaEscala;
            de cadastros: um aviso anônimo de “mais uma pessoa”, uma vez por
            conta, sem nome, e-mail ou plantões (ver ensureCounted). */
         function defaultData() {
-          return { displayName: "", scheduleName: "", email: "", passwordHash: "", dailyRateCents: 25000, shifts: [], uploads: [], notified: {}, roster: [], bcRoster: [], counterCountedVersion: 0, city: "Itapoá", countedCity: "", sheetPatterns: {} };
+          return { displayName: "", scheduleName: "", email: "", passwordHash: "", dailyRateCents: 25000, shifts: [], uploads: [], notified: {}, roster: [], bcRoster: [], counterCountedVersion: 0, fileNoticeDismissed: [], city: "Itapoá", countedCity: "", sheetPatterns: {} };
         }
         function normalizeEmail(raw) { return String(raw || "").trim().toLowerCase(); }
         function hashPassword(pw) {
@@ -2481,6 +2496,7 @@ window.parsePerguntaEscala = parsePerguntaEscala;
             ? Math.floor(u.counterCountedVersion) : 0;
           if (Array.isArray(u.shifts)) d.shifts = u.shifts;
           if (Array.isArray(u.uploads)) d.uploads = u.uploads;
+          if (Array.isArray(u.fileNoticeDismissed)) d.fileNoticeDismissed = u.fileNoticeDismissed.filter(function (x) { return typeof x === "string"; });
           if (u.notified && typeof u.notified === "object") d.notified = u.notified;
           /* Escala inteira guardada a cada PDF: quem está em cada posto/dia
              (roster) e quem está de bombeiro em cada dia/turno (bcRoster).
@@ -2932,6 +2948,7 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           renderBcPage(user);
           renderPerfil(user);
           renderUploads(user);
+          renderFileNotice(user);
           if (viewingUploadIdx != null) renderScaleViewer();
           renderAskDesc(user);
           refreshSetupChrome(user);
@@ -3873,6 +3890,9 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           var user = currentUser();
           if (hasSchedule(user)) showApp("inicio");
           else openSetup("gv");
+          /* Depois que a tela principal já apareceu: limpa "ENQUETE"
+             salvo e relê arquivos guardados com leitor antigo. */
+          scheduleAutoReread();
         }
         $("tabLogin").addEventListener("click", function () { setAuthMode("login"); });
         $("tabRegister").addEventListener("click", function () { setAuthMode("register"); });
@@ -3977,6 +3997,7 @@ window.parsePerguntaEscala = parsePerguntaEscala;
             var users = loadUsers();
             delete users[email];
             saveUsers(users);
+            idbDeleteFiles(email);
           }
           setSession("");
           $("clearDataBtn").classList.remove("hidden");
@@ -4184,6 +4205,342 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           });
         }
 
+        /* ---------- arquivo original guardado + releitura automática ----------
+           Ao carregar uma escala, o arquivo original (PDF ou planilha)
+           fica guardado NESTE aparelho, no IndexedDB, junto da conta e da
+           identidade da escala (tipo + período). Quando o leitor melhora
+           (PARSER_VERSION sobe), ao abrir o app ele relê sozinho esses
+           arquivos em segundo plano e atualiza roster e plantões —
+           ninguém precisa carregar a escala de novo por causa de uma
+           correção de leitura. Marcações "trabalhei", plantões manuais e
+           o valor da diária são preservados; se a releitura falhar, os
+           dados anteriores ficam intactos. Escala carregada antes desta
+           novidade não tem arquivo guardado: o app avisa uma vez para a
+           pessoa carregar o arquivo uma última vez. */
+        var FILE_DB_NAME = "egvNovo-arquivos";
+        var FILE_MAX_BYTES = 15 * 1024 * 1024;
+        var FILE_NOTICE_TEXT = "Novidade: agora o aplicativo guarda o arquivo da sua escala aqui neste aparelho e se atualiza sozinho quando a leitura da escala melhorar — sem você precisar carregar nada de novo. Para isso, carregue o arquivo da sua escala uma última vez. Seus plantões, suas marcações de “trabalhei” e seu valor por dia continuam do mesmo jeito.";
+        function uploadIdentity(rec) {
+          if (!rec) return "";
+          var tipo = rec.tipo === "bc" ? "bc" : "gv";
+          if (rec.inicio && rec.fim) return tipo + "|" + rec.inicio + "|" + rec.fim;
+          if (rec.mesReferencia) return tipo + "|" + rec.mesReferencia;
+          return tipo + "|" + String(rec.fileName || "");
+        }
+        /* Escalas carregadas que ainda NÃO têm arquivo guardado (e que a
+           pessoa ainda não dispensou o aviso). Se a mesma escala foi
+           recarregada depois e o arquivo ficou guardado, ela sai daqui. */
+        function uncoveredUploads(user) {
+          var covered = {}, dismissed = {}, out = [], seen = {};
+          (user.uploads || []).forEach(function (u) {
+            if (u && (u.hasFile || u.arquivoGrande)) covered[uploadIdentity(u)] = true;
+          });
+          (user.fileNoticeDismissed || []).forEach(function (k) { dismissed[k] = true; });
+          (user.uploads || []).forEach(function (u) {
+            if (!u) return;
+            var id = uploadIdentity(u);
+            if (covered[id] || dismissed[id] || seen[id]) return;
+            seen[id] = true;
+            out.push(u);
+          });
+          return out;
+        }
+        /* "ENQUETE" salvo como se fosse pessoa (leitura antiga): some dos
+           nomes guardados, sem mexer em mais nada. */
+        function cleanEnqueteFromUser(u) {
+          var changed = false;
+          (u.roster || []).forEach(function (r) {
+            var antes = (r.nomes || []).length;
+            r.nomes = (r.nomes || []).filter(function (n) { return normTexto(n) !== "ENQUETE"; });
+            if (r.nomes.length !== antes) changed = true;
+          });
+          var antesBc = (u.bcRoster || []).length;
+          u.bcRoster = (u.bcRoster || []).filter(function (r) { return normTexto(r.nome) !== "ENQUETE"; });
+          if (u.bcRoster.length !== antesBc) changed = true;
+          return changed;
+        }
+        /* Reconcilia os plantões derivados de uma escala relida/recarregada:
+           plantão que veio de leitura antiga e não existe mais na leitura
+           nova (posto errado, por exemplo) sai; o novo entra sem duplicar.
+           Plantão manual (id "m…") nunca sai. Marcação "trabalhei" fica —
+           se o plantão corrigido é no mesmo dia, a marcação passa pra ele. */
+        function reconcileShifts(u, result, tipo) {
+          var isBc = tipo === "bc";
+          var added = 0, existing = 0, removed = 0;
+          u.shifts = u.shifts || [];
+          var newKeys = {}, coverageDates = {}, workedByDate = {};
+          (result.shifts || []).forEach(function (s) {
+            newKeys[isBc ? s.date + "|" + s.turno : s.date + "|" + normTexto(s.posto)] = true;
+          });
+          if (isBc) {
+            (result.roster || []).forEach(function (r) { coverageDates[r.date] = true; });
+          } else {
+            (result.cobertura || []).forEach(function (c) { coverageDates[c.date] = true; });
+          }
+          (result.shifts || []).forEach(function (s) { coverageDates[s.date] = true; });
+          u.shifts.forEach(function (s) {
+            if (shiftTipo(s) === tipo && s.worked) workedByDate[s.date] = true;
+          });
+          u.shifts = u.shifts.filter(function (s) {
+            if (shiftTipo(s) !== tipo) return true;
+            var parsedId = isBc ? /^b/.test(String(s.id || "")) : /^p/.test(String(s.id || ""));
+            if (!parsedId) return true;
+            if (!coverageDates[s.date]) return true;
+            var key = isBc ? s.date + "|" + s.turno : s.date + "|" + normTexto(s.posto);
+            if (newKeys[key]) return true;
+            removed++;
+            return false;
+          });
+          (result.shifts || []).forEach(function (s) {
+            var has = u.shifts.some(function (x) {
+              if (shiftTipo(x) !== tipo || x.date !== s.date) return false;
+              return isBc ? x.turno === s.turno
+                : String(x.posto || "").toLowerCase() === String(s.posto).toLowerCase();
+            });
+            if (has) { existing++; return; }
+            added++;
+            var novo = {
+              id: (isBc ? "b" : "p") + Date.now().toString(36) + added.toString(36) +
+                Math.floor(Math.random() * 1e6).toString(36),
+              date: s.date, worked: !!workedByDate[s.date]
+            };
+            if (isBc) { novo.tipo = "bc"; novo.turno = s.turno; novo.valorCents = bcTurnoCents(s.turno); }
+            else { novo.posto = s.posto; }
+            u.shifts.push(novo);
+          });
+          return { added: added, existing: existing, removed: removed };
+        }
+        function filesDb() {
+          return new Promise(function (resolve) {
+            try {
+              if (!window.indexedDB) { resolve(null); return; }
+              var req = window.indexedDB.open(FILE_DB_NAME, 1);
+              req.onupgradeneeded = function () {
+                var db = req.result;
+                if (!db.objectStoreNames.contains("arquivos")) {
+                  db.createObjectStore("arquivos", { keyPath: "key" });
+                }
+              };
+              req.onsuccess = function () { resolve(req.result); };
+              req.onerror = function () { resolve(null); };
+              req.onblocked = function () { resolve(null); };
+            } catch (e) { resolve(null); }
+          });
+        }
+        function idbPutFile(rec) {
+          return filesDb().then(function (db) {
+            if (!db) return false;
+            return new Promise(function (resolve) {
+              try {
+                var tx = db.transaction("arquivos", "readwrite");
+                tx.objectStore("arquivos").put(rec);
+                tx.oncomplete = function () { resolve(true); };
+                tx.onerror = function () { resolve(false); };
+                tx.onabort = function () { resolve(false); };
+              } catch (e) { resolve(false); }
+            });
+          }).catch(function () { return false; });
+        }
+        function idbGetFiles(email) {
+          return filesDb().then(function (db) {
+            if (!db) return null;
+            return new Promise(function (resolve) {
+              try {
+                var req = db.transaction("arquivos", "readonly").objectStore("arquivos").getAll();
+                req.onsuccess = function () {
+                  resolve((req.result || []).filter(function (r) { return r && r.email === email; }));
+                };
+                req.onerror = function () { resolve(null); };
+              } catch (e) { resolve(null); }
+            });
+          }).catch(function () { return null; });
+        }
+        function idbDeleteFiles(email) {
+          return idbGetFiles(email).then(function (recs) {
+            if (!recs || recs.length === 0) return false;
+            return filesDb().then(function (db) {
+              if (!db) return false;
+              return new Promise(function (resolve) {
+                try {
+                  var tx = db.transaction("arquivos", "readwrite");
+                  var store = tx.objectStore("arquivos");
+                  recs.forEach(function (r) { store.delete(r.key); });
+                  tx.oncomplete = function () { resolve(true); };
+                  tx.onerror = function () { resolve(false); };
+                } catch (e) { resolve(false); }
+              });
+            });
+          }).catch(function () { return false; });
+        }
+        function markUploadFile(identity, patch) {
+          updateUser(function (u) {
+            (u.uploads || []).forEach(function (rec) {
+              if (uploadIdentity(rec) !== identity) return;
+              Object.keys(patch).forEach(function (k) { rec[k] = patch[k]; });
+            });
+          });
+        }
+        /* Guarda o arquivo original da escala recém-carregada. Se for
+           grande demais ou o aparelho não deixar guardar, a escala já
+           carregada continua valendo do mesmo jeito, sem erro na tela. */
+        function storeScheduleFile(file, tipo, result, range) {
+          var email = sessionEmail();
+          if (!email || !file) return Promise.resolve(false);
+          var recBase = {
+            tipo: tipo, mesReferencia: result.mesReferencia || null, fileName: file.name || ""
+          };
+          if (range) { recBase.inicio = range.inicio; recBase.fim = range.fim; }
+          var identity = uploadIdentity(recBase);
+          if (file.size && file.size > FILE_MAX_BYTES) {
+            markUploadFile(identity, { arquivoGrande: true });
+            return Promise.resolve(false);
+          }
+          var rec = {
+            key: email + "|" + identity,
+            email: email, identity: identity, tipo: tipo,
+            fileName: file.name || "", fileType: file.type || "",
+            size: file.size || 0, parserVersion: PARSER_VERSION,
+            mesReferencia: recBase.mesReferencia,
+            inicio: range ? range.inicio : null, fim: range ? range.fim : null,
+            blob: file, at: Date.now()
+          };
+          return idbPutFile(rec).then(function (ok) {
+            if (ok) {
+              markUploadFile(identity, {
+                hasFile: true, parserVersion: PARSER_VERSION, fileKey: rec.key
+              });
+              render();
+            }
+            return ok;
+          });
+        }
+        function storedFileAsFile(rec) {
+          var blob = rec.blob;
+          if (!blob) return null;
+          try {
+            return new File([blob], rec.fileName || "escala", { type: rec.fileType || blob.type || "" });
+          } catch (e) {
+            try { Object.defineProperty(blob, "name", { value: rec.fileName || "escala" }); } catch (e2) {}
+            return blob;
+          }
+        }
+        /* Relê um arquivo guardado com o leitor atual (mesmos caminhos da
+           carga manual: PDF ou planilha, guarda-vidas ou bombeiro). */
+        function parseStoredFile(rec, user) {
+          var file = storedFileAsFile(rec);
+          if (!file) return Promise.resolve(null);
+          var nowD = new Date();
+          var today = { year: nowD.getFullYear(), month: nowD.getMonth() + 1 };
+          if (isSheetFile(file)) {
+            return readSheetFile(file).then(function (sheets) {
+              var parse = rec.tipo === "bc" ? window.parsePlanilhaBombeiro : window.parsePlanilhaEscala;
+              return parse(sheets, user.scheduleName, file.name, today, sheetPatternHint(user, rec.tipo));
+            });
+          }
+          if (typeof window.pdfjsLib === "undefined") return Promise.resolve(null);
+          return extractPdfPages(file).then(function (extracted) {
+            var corpus = extracted.corpus + "\n" + file.name;
+            return rec.tipo === "bc"
+              ? window.parseBombeiro(extracted.pages, user.scheduleName, corpus, today)
+              : window.parseEscala(extracted.pages, user.scheduleName, corpus, today);
+          });
+        }
+        function applyRereadResult(rec, result) {
+          saveSheetPattern(result, rec.tipo);
+          if (rec.tipo === "bc") mergeBcRoster(result); else mergeRoster(result);
+          updateUser(function (u) { reconcileShifts(u, result, rec.tipo); });
+          var range = uploadRange((rec.tipo === "bc"
+            ? (result.roster || []).map(function (r) { return r.date; })
+            : (result.cobertura || []).map(function (c) { return c.date; })));
+          var patch = { hasFile: true, parserVersion: PARSER_VERSION, fileKey: rec.key };
+          if (range) { patch.inicio = range.inicio; patch.fim = range.fim; }
+          markUploadFile(rec.identity, patch);
+          rec.parserVersion = PARSER_VERSION;
+          return idbPutFile(rec);
+        }
+        var autoRereadBusy = false;
+        function autoRereadSchedules() {
+          var email = sessionEmail();
+          if (!email || autoRereadBusy) return Promise.resolve(0);
+          autoRereadBusy = true;
+          var cleaned = false;
+          updateUser(function (u) { cleaned = cleanEnqueteFromUser(u); });
+          if (cleaned) render();
+          return idbGetFiles(email).then(function (recs) {
+            if (!recs) return 0;
+            /* Registro diz que tem arquivo, mas o arquivo sumiu do
+               aparelho (limpeza do navegador): volta a pedir uma carga. */
+            var storedIds = {};
+            recs.forEach(function (r) { storedIds[r.identity] = true; });
+            var user0 = loadData();
+            var missing = (user0.uploads || []).some(function (u) {
+              return u && u.hasFile && !storedIds[uploadIdentity(u)];
+            });
+            if (missing) {
+              updateUser(function (u) {
+                (u.uploads || []).forEach(function (rec) {
+                  if (rec && rec.hasFile && !storedIds[uploadIdentity(rec)]) rec.hasFile = false;
+                });
+              });
+              render();
+            }
+            var stale = recs.filter(function (r) {
+              return (r.parserVersion || 0) < PARSER_VERSION;
+            });
+            var updated = 0;
+            var chain = Promise.resolve();
+            stale.forEach(function (rec) {
+              chain = chain.then(function () {
+                var user = loadData();
+                if (!user.scheduleName) return null;
+                return parseStoredFile(rec, user).then(function (result) {
+                  if (!result || !result.hasGrid) return null;
+                  return applyRereadResult(rec, result).then(function () { updated++; });
+                }).catch(function () { return null; });
+              });
+            });
+            return chain.then(function () {
+              if (updated > 0) {
+                render();
+                checkAlerts();
+                toast(updated === 1
+                  ? "Sua escala foi atualizada automaticamente."
+                  : "Suas escalas foram atualizadas automaticamente.");
+              }
+              return updated;
+            });
+          }).catch(function () { return 0; }).then(function (n) {
+            autoRereadBusy = false;
+            return n;
+          });
+        }
+        function scheduleAutoReread() {
+          setTimeout(function () { autoRereadSchedules(); }, 600);
+        }
+        function renderFileNotice(user) {
+          var box = $("fileNotice");
+          if (!box) return;
+          var pending = uncoveredUploads(user);
+          if (pending.length === 0) { box.classList.add("hidden"); return; }
+          $("fileNoticeText").textContent = FILE_NOTICE_TEXT;
+          $("fileNoticeLoadBtn").setAttribute("data-tipo", pending[0].tipo === "bc" ? "bc" : "gv");
+          box.classList.remove("hidden");
+        }
+        $("fileNoticeLoadBtn").addEventListener("click", function () {
+          openSetup($("fileNoticeLoadBtn").getAttribute("data-tipo") || "gv");
+        });
+        $("fileNoticeDismissBtn").addEventListener("click", function () {
+          var pending = uncoveredUploads(loadData());
+          updateUser(function (u) {
+            u.fileNoticeDismissed = u.fileNoticeDismissed || [];
+            pending.forEach(function (rec) {
+              var id = uploadIdentity(rec);
+              if (u.fileNoticeDismissed.indexOf(id) < 0) u.fileNoticeDismissed.push(id);
+            });
+          });
+          render();
+        });
+
         /* ---------- carregar escala: PDF ou planilha (XLS/XLSX/CSV) ---------- */
         $("uploadBtn").addEventListener("click", function () { $("pdfInput").click(); });
         $("pdfInput").addEventListener("change", function (e) {
@@ -4349,29 +4706,19 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           saveSheetPattern(result, "gv");
             mergeRoster(result);
             if (result.shifts.length === 0) {
-              setUploadResult('<p class="upload-warn">Não encontrei “' + esc(user.scheduleName) + '” nessa escala. Confira no passo 1 aqui em cima se o nome está escrito igualzinho ao da escala — qualquer letra diferente atrapalha a busca. A escala foi guardada mesmo assim: você já pode perguntar na página inicial quem está em cada posto.</p>');
-              recordUpload(file.name, result.mesReferencia, 0, "gv", uploadRange((result.cobertura || []).map(function (c) { return c.date; })));
+              setUploadResult('<p class="upload-warn">Não encontrei “' + esc(loadData().scheduleName) + '” nessa escala. Confira no passo 1 aqui em cima se o nome está escrito igualzinho ao da escala — qualquer letra diferente atrapalha a busca. A escala foi guardada mesmo assim: você já pode perguntar na página inicial quem está em cada posto.</p>');
+              var range0 = uploadRange((result.cobertura || []).map(function (c) { return c.date; }));
+              recordUpload(file.name, result.mesReferencia, 0, "gv", range0);
+              storeScheduleFile(file, "gv", result, range0);
               render();
               return;
             }
-            var added = 0, existing = 0;
-            updateUser(function (u) {
-              u.shifts = u.shifts || [];
-              result.shifts.forEach(function (s) {
-                var has = u.shifts.some(function (x) {
-                  return shiftTipo(x) === "gv" && x.date === s.date && String(x.posto || "").toLowerCase() === s.posto.toLowerCase();
-                });
-                if (has) { existing++; }
-                else {
-                  added++;
-                  u.shifts.push({
-                    id: "p" + Date.now().toString(36) + added.toString(36) + Math.floor(Math.random() * 1e6).toString(36),
-                    date: s.date, posto: s.posto, worked: false
-                  });
-                }
-              });
-            });
-            recordUpload(file.name, result.mesReferencia, result.shifts.length, "gv", uploadRange((result.cobertura || []).map(function (c) { return c.date; })));
+            var counts = { added: 0, existing: 0 };
+            updateUser(function (u) { counts = reconcileShifts(u, result, "gv"); });
+            var added = counts.added, existing = counts.existing;
+            var range = uploadRange((result.cobertura || []).map(function (c) { return c.date; }));
+            recordUpload(file.name, result.mesReferencia, result.shifts.length, "gv", range);
+            storeScheduleFile(file, "gv", result, range);
 
             var chips = result.shifts.map(function (s) {
               var dt = parseLocalDate(s.date);
@@ -4398,29 +4745,19 @@ window.parsePerguntaEscala = parsePerguntaEscala;
           saveSheetPattern(result, "bc");
             mergeBcRoster(result);
             if (result.shifts.length === 0) {
-              setBcUploadResult('<p class="upload-warn">Não encontrei “' + esc(user.scheduleName) + '” nessa escala de bombeiro. Na escala de bombeiro o nome pode estar escrito de outro jeito (só o primeiro nome e um sobrenome, por exemplo) — confira no passo 1 aqui em cima se o nome bate com o que está na escala. A escala foi guardada mesmo assim: você já pode perguntar na página inicial quem está de bombeiro em cada dia.</p>');
-              recordUpload(file.name, result.mesReferencia, 0, "bc", uploadRange((result.roster || []).map(function (r) { return r.date; })));
+              setBcUploadResult('<p class="upload-warn">Não encontrei “' + esc(loadData().scheduleName) + '” nessa escala de bombeiro. Na escala de bombeiro o nome pode estar escrito de outro jeito (só o primeiro nome e um sobrenome, por exemplo) — confira no passo 1 aqui em cima se o nome bate com o que está na escala. A escala foi guardada mesmo assim: você já pode perguntar na página inicial quem está de bombeiro em cada dia.</p>');
+              var range0 = uploadRange((result.roster || []).map(function (r) { return r.date; }));
+              recordUpload(file.name, result.mesReferencia, 0, "bc", range0);
+              storeScheduleFile(file, "bc", result, range0);
               render();
               return;
             }
-            var added = 0, existing = 0;
-            updateUser(function (u) {
-              u.shifts = u.shifts || [];
-              result.shifts.forEach(function (s) {
-                var has = u.shifts.some(function (x) {
-                  return shiftTipo(x) === "bc" && x.date === s.date;
-                });
-                if (has) { existing++; }
-                else {
-                  added++;
-                  u.shifts.push({
-                    id: "b" + Date.now().toString(36) + added.toString(36) + Math.floor(Math.random() * 1e6).toString(36),
-                    date: s.date, tipo: "bc", turno: s.turno, valorCents: bcTurnoCents(s.turno), worked: false
-                  });
-                }
-              });
-            });
-            recordUpload(file.name, result.mesReferencia, result.shifts.length, "bc", uploadRange((result.roster || []).map(function (r) { return r.date; })));
+            var counts = { added: 0, existing: 0 };
+            updateUser(function (u) { counts = reconcileShifts(u, result, "bc"); });
+            var added = counts.added, existing = counts.existing;
+            var range = uploadRange((result.roster || []).map(function (r) { return r.date; }));
+            recordUpload(file.name, result.mesReferencia, result.shifts.length, "bc", range);
+            storeScheduleFile(file, "bc", result, range);
 
             var chips = result.shifts.map(function (s) {
               var dt = parseLocalDate(s.date);
@@ -4503,7 +4840,7 @@ window.parsePerguntaEscala = parsePerguntaEscala;
         function recordUpload(fileName, mesReferencia, count, tipo, range) {
           updateUser(function (u) {
             u.uploads = u.uploads || [];
-            var rec = { fileName: fileName, mesReferencia: mesReferencia, count: count, tipo: tipo || "gv", at: Date.now() };
+            var rec = { fileName: fileName, mesReferencia: mesReferencia, count: count, tipo: tipo || "gv", at: Date.now(), parserVersion: PARSER_VERSION, hasFile: false };
             if (range) { rec.inicio = range.inicio; rec.fim = range.fim; }
             u.uploads.push(rec);
           });
