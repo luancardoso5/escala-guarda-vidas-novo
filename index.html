@@ -1225,35 +1225,40 @@ function cellNames(words, dictWords) {
   flush();
   return names;
 }
-function readPage(grid, dict, target, rotuloNoTopo) {
+function readPage(grid, dict, target) {
+  /* Estrutura da grade, reconhecida sem calibragem por desenho: o rótulo
+     do posto fica centrado na célula mesclada do bloco dele, e as linhas
+     de nomes ocupam o bloco inteiro, acima e abaixo do rótulo. Logo, a
+     fronteira entre dois postos vizinhos é o meio do caminho entre os
+     dois rótulos — cada linha de nomes pertence ao rótulo mais próximo.
+     Isso vale para bloco de 1 linha (QUADRI) ou de 4 linhas (P12/P13) e
+     para qualquer município que monte a escala assim (postos nas linhas,
+     dias nas colunas), sem precisar detectar "qual é o desenho".
+     Conferido visualmente nas escalas de Itapoá 05–15/12 e 16–24/12/2026:
+     P12 = Francine/Paloma/Aldo/Rafael, P13 = Gustavo/Julieta/Luan,
+     P14 = Dana/Alex/Juan. As regras anteriores erravam dos dois lados:
+     a distância assimétrica jogava as linhas de baixo para o posto
+     seguinte (Rafael, do P12, aparecia no P13) e a fronteira no rótulo
+     puxava as linhas de cima do posto seguinte (Dana/Alex, do P14,
+     apareciam como colegas do P13). */
   const rowFor = (y) => {
-    if (rotuloNoTopo) {
-      /* Escala nova de Itapoá (dez/2026 em diante): o rótulo do posto fica
-         no topo do bloco e as linhas de nomes descem até o rótulo do posto
-         seguinte. A fronteira é o próprio rótulo (+3 de folga, porque a
-         primeira linha às vezes fica um pouco acima da base do rótulo).
-         Sem isso, as linhas de baixo de um posto caíam no posto seguinte
-         (ex.: Rafael, do P12, aparecia no P13). */
-      for (let i = 0;i < grid.labels.length; i++) {
-        const top = grid.labels[i].y + 3;
-        const next = grid.labels[i + 1];
-        const bottom = next ? next.y + 3 : -Infinity;
-        if (y <= top && y > bottom)
-          return i;
-      }
-      return -1;
-    }
     let bestIdx = -1;
     let bestDist = Infinity;
     for (let i = 0;i < grid.labels.length; i++) {
-      const ly = grid.labels[i].y;
-      const dist = ly > y ? ly - y : (y - ly) * 0.5;
+      const dist = Math.abs(grid.labels[i].y - y);
       if (dist < bestDist) {
         bestDist = dist;
         bestIdx = i;
       }
     }
-    return bestDist <= 30 ? bestIdx : -1;
+    /* Teto de distância: linha longe de qualquer rótulo (rodapé, legenda)
+       não é nome de posto nenhum. O teto acompanha o espaçamento dos
+       rótulos da página, para bloco alto não ficar de fora. */
+    let maxGap = 0;
+    for (let i = 0;i + 1 < grid.labels.length; i++)
+      maxGap = Math.max(maxGap, grid.labels[i].y - grid.labels[i + 1].y);
+    const cap = Math.max(30, maxGap * 0.75);
+    return bestDist <= cap ? bestIdx : -1;
   };
   const colFor = (x) => {
     if (grid.starts) {
@@ -1359,32 +1364,6 @@ function parseEscala(pages, targetName, corpus, today) {
     }
   }
   const dict = [...dictSet].sort((a, b) => b.length - a.length);
-  /* Qual é o desenho da escala? Na antiga (05–15/12/2026) o rótulo do
-     posto fica no meio do bloco, com linha em branco separando os postos:
-     poucas linhas de nomes entre um rótulo e o seguinte (média 1,9) e a
-     primeira linha bem abaixo do rótulo. Na nova (16/12/2026 em diante) o
-     rótulo fica no topo do bloco e os nomes descem até o próximo rótulo:
-     mais linhas entre rótulos (média 2,6) e primeira linha colada no
-     rótulo. A conta é do documento inteiro, porque a 2ª página sozinha
-     tem blocos com linhas em branco e enganaria a detecção. */
-  let linhasEntreRotulos = 0;
-  let paresRotulos = 0;
-  let primeiraLinhaColada = 0;
-  for (const grid of grids) {
-    const rowYs = [...new Set(grid.dataItems.map((it) => Math.round(it.y * 2) / 2))].sort((a, b) => b - a);
-    for (let i = 0;i + 1 < grid.labels.length; i++) {
-      const label = grid.labels[i];
-      const next = grid.labels[i + 1];
-      linhasEntreRotulos += rowYs.filter((y) => y < label.y && y > next.y).length;
-      paresRotulos++;
-      const below = rowYs.find((y) => y < label.y);
-      if (below != null && label.y - below <= 6)
-        primeiraLinhaColada++;
-    }
-  }
-  const rotuloNoTopo = paresRotulos > 0 &&
-    linhasEntreRotulos / paresRotulos >= 2.3 &&
-    primeiraLinhaColada / paresRotulos >= 0.25;
   const monthCounts = new Map;
   const shifts = [];
   const seen = new Set;
@@ -1396,7 +1375,7 @@ function parseEscala(pages, targetName, corpus, today) {
       const key = col.iso.slice(0, 7);
       monthCounts.set(key, (monthCounts.get(key) ?? 0) + 1);
     }
-    const page = readPage(grid, dict, target, rotuloNoTopo);
+    const page = readPage(grid, dict, target);
     for (const s of page.shifts) {
       const key = `${s.date}|${s.posto}`;
       if (!seen.has(key)) {
